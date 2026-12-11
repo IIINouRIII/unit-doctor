@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Unit Doctor — core tests</title>
+<meta name="robots" content="noindex" />
+<style>
+  body { margin: 0; padding: 28px; background: #0b1220; color: #e6edf3; font: 15px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  h1 { font: 600 20px/1.3 Inter, system-ui, sans-serif; margin: 0 0 4px; }
+  p { color: #93a2b8; margin: 0 0 18px; font-family: Inter, system-ui, sans-serif; }
+  ol { padding-left: 22px; }
+  li { margin: 4px 0; }
+  .pass { color: #3fd6a8; }
+  .fail { color: #ff7b72; }
+  #summary { font-weight: 700; margin-top: 16px; }
+  #summary.fail { color: #ff7b72; }
+  #summary.pass { color: #3fd6a8; }
+</style>
+</head>
+<body>
+<h1>Unit Doctor core — browser tests</h1>
+<p>The same C++ core that the app uses, loaded from unitdoctor.wasm, plus the shipped samples.</p>
+<ol id="out"></ol>
+<div id="summary">running…</div>
+
+<script src="wasm.js"></script>
+<script>
+(function () {
+  'use strict';
+  const out = document.getElementById('out');
+  const summaryEl = document.getElementById('summary');
+  let passed = 0, failed = 0;
+
+  function check(ok, text) {
+    const li = document.createElement('li');
+    li.className = ok ? 'pass' : 'fail';
+    li.textContent = (ok ? 'PASS ' : 'FAIL ') + text;
+    out.appendChild(li);
+    if (ok) passed++; else failed++;
+  }
+
+  const FACES = [
+    [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+    [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+    [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]
+  ];
+
+  function box(sx, sy, sz) {
+    const v = [
+      [0, 0, 0], [sx, 0, 0], [sx, sy, 0], [0, sy, 0],
+      [0, 0, sz], [sx, 0, sz], [sx, sy, sz], [0, sy, sz]
+    ];
+    return FACES.map(function (f) { return [v[f[0]], v[f[1]], v[f[2]]]; });
+  }
+
+  function binaryStl(tris) {
+    const buf = new ArrayBuffer(84 + tris.length * 50);
+    const dv = new DataView(buf);
+    dv.setUint32(80, tris.length, true);
+    let o = 84;
+    for (const t of tris) {
+      o += 12;
+      for (const v of t) {
+        dv.setFloat32(o, v[0], true);
+        dv.setFloat32(o + 4, v[1], true);
+        dv.setFloat32(o + 8, v[2], true);
+        o += 12;
+      }
+      o += 2;
+    }
+    return new Uint8Array(buf);
+  }
+
+  function asciiStl(tris) {
+    let s = 'solid test\n';
+    for (const t of tris) {
+      s += 'facet normal 0 0 0\nouter loop\n';
+      for (const v of t) s += 'vertex ' + v[0] + ' ' + v[1] + ' ' + v[2] + '\n';
+      s += 'endloop\nendfacet\n';
+    }
+    return new TextEncoder().encode(s + 'endsolid test\n');
+  }
+
+  function load(url) {
+    return fetch(url).then(function (r) {
+      if (!r.ok) throw new Error('cannot fetch ' + url);
+      return r.arrayBuffer();
+    }).then(function (b) { return new Uint8Array(b); });
+  }
+
+  UnitDoctorCore.load('unitdoctor.wasm').then(function (core) {
+    function run(stl) {
+      core.load(stl);
+      return core.summary();
+    }
+
+    const mm = run(binaryStl(box(12, 12, 8)));
+    check(mm.triangles === 12, 'box has 12 triangles');
+    check(Math.abs(mm.dims[0] - 12) < 0.01 && Math.abs(mm.dims[2] - 8) < 0.01, 'box size is 12 x 12 x 8, got ' + mm.dims.join(' x '));
+    check(Math.abs(mm.volume - 1152) < 1, 'box volume is 1152, got ' + mm.volume.toFixed(2));
+    check(Math.abs(mm.area - 672) < 1, 'box surface is 672, got ' + mm.area.toFixed(2));
+    check(mm.unitCode === 0, 'box reads as millimetres, got ' + mm.unit);
+
+    const micron = run(binaryStl(box(12000, 12000, 8000)));
+    check(micron.unitCode === 3, '12000 units read as micrometres, got ' + micron.unit);
+    check(Math.abs(micron.dims[0] * micron.suggestedScale - 12) < 0.01, 'micrometres scale to 12 mm');
+
+    const inch = run(binaryStl(box(12 / 25.4, 12 / 25.4, 8 / 25.4)));
+    check(inch.unitCode === 2, '0.47 units read as inches, got ' + inch.unit);
+    check(Math.abs(inch.dims[0] * inch.suggestedScale - 12) < 0.01, 'inches scale to 12 mm');
+
+    const ascii = run(asciiStl(box(12, 12, 8)));
+    check(ascii.triangles === 12, 'ASCII STL parses');
+
+    const odd = run(binaryStl(box(1000000, 1000000, 1000000)));
+    check(odd.unitCode === 5, 'a 1 000 000 unit part has no guess');
+
+    run(binaryStl(box(12000, 12000, 8000)));
+    const exported = core.exportStl(0.001);
+    check(exported.length === 84 + 12 * 50, 'export gives a binary STL, got ' + exported.length + ' bytes');
+    const back = run(exported);
+    check(Math.abs(back.dims[0] - 12) < 0.01, 'exported micron box is 12 mm, got ' + back.dims[0].toFixed(3));
+
+    let rejected = false;
+    try { core.load(new Uint8Array(20)); } catch (e) { rejected = true; }
+    check(rejected, 'a short file is rejected with a message');
+
+    return load('samples/box-micron.stl').then(function (s) {
+      const sample = run(s);
+      check(sample.unitCode === 3 && Math.abs(sample.dims[0] * sample.suggestedScale - 12) < 0.01,
+        'shipped micron sample reads 12 mm');
+    });
+  }).then(function () {
+    summaryEl.textContent = passed + ' passed, ' + failed + ' failed';
+    summaryEl.className = failed ? 'fail' : 'pass';
+    document.title = (failed ? 'FAILED' : 'ALL PASS') + ' — Unit Doctor tests';
+  }).catch(function (err) {
+    check(false, 'core loads: ' + err.message);
+    summaryEl.textContent = passed + ' passed, ' + failed + ' failed';
+    summaryEl.className = 'fail';
+    document.title = 'FAILED — Unit Doctor tests';
+  });
+})();
+</script>
+</body>
+</html>
